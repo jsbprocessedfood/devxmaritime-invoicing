@@ -26,6 +26,7 @@
         <h1>Devx Maritime Invoice Builder</h1>
         <p>Invoice Format Generator & Multi-Company Manager</p>
       </div>
+      <div id="centralSyncBadge" class="sync-status-badge status-syncing" title="Authoritative shared invoice database">Connecting to shared database...</div>
     </div>
 
     <div class="header-actions">
@@ -522,17 +523,19 @@
           <table class="inv-items-table">
             <thead>
               <tr>
-                <th style="width: 25%;">Description</th>
-                <th style="width: 8%;">SAC / HSN</th>
-                <th style="width: 8%;">Cntr Type</th>
-                <th style="width: 5%;">Qty</th>
-                <th style="width: 5%;">Cur</th>
-                <th style="width: 10%;">Amount Per Cntr</th>
-                <th style="width: 6%;">Ex Rate</th>
-                <th style="width: 11%;">Taxable Amount in INR</th>
-                <th style="width: 6%;">IGST RATE</th>
-                <th style="width: 8%;">IGST</th>
-                <th style="width: 13%;">Amount In INR</th>
+                <th style="width: 19%;">Description</th>
+                <th style="width: 7%;">SAC / HSN</th>
+                <th style="width: 7%;">Cntr Type</th>
+                <th style="width: 4%;">Qty</th>
+                <th style="width: 4%;">Cur</th>
+                <th style="width: 9%;">Amount Per Cntr</th>
+                <th style="width: 5%;">Ex Rate</th>
+                <th style="width: 10%;">Taxable Amount in INR</th>
+                <th style="width: 5%;">GST RATE</th>
+                <th style="width: 6%;">CGST</th>
+                <th style="width: 6%;">SGST</th>
+                <th style="width: 6%;">IGST</th>
+                <th style="width: 12%;">Amount In INR</th>
               </tr>
             </thead>
             <tbody id="viewItemsBody">
@@ -546,6 +549,8 @@
               <strong>Total :&nbsp;</strong><span id="viewTotalInWords">ONE HUNDRED AND THIRTEEN THOUSAND EIGHT HUNDRED AND EIGHTY ONE AND EIGHTY PAISE ONLY.</span>
             </div>
             <div class="inv-total-cell" id="viewTotalTaxable">96,510.00</div>
+            <div class="inv-total-cell" id="viewTotalCGST">0.00</div>
+            <div class="inv-total-cell" id="viewTotalSGST">0.00</div>
             <div class="inv-total-cell" id="viewTotalIGST">17,371.80</div>
             <div class="inv-total-cell" id="viewTotalGrand">113,881.80</div>
           </div>
@@ -616,6 +621,14 @@
           <div class="kpi-card">
             <div class="kpi-title">TOTAL TAXABLE VALUE</div>
             <div class="kpi-value text-accent" id="kpiTotalTaxable">₹0.00</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-title">TOTAL CGST TAX</div>
+            <div class="kpi-value text-warning" id="kpiTotalCGST">₹0.00</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-title">TOTAL SGST TAX</div>
+            <div class="kpi-value text-warning" id="kpiTotalSGST">₹0.00</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-title">TOTAL IGST TAX</div>
@@ -696,6 +709,8 @@
                 <th>Customer GSTIN</th>
                 <th>Vessel / B/L No</th>
                 <th class="text-right">Taxable Amt</th>
+                <th class="text-right">CGST Amt</th>
+                <th class="text-right">SGST Amt</th>
                 <th class="text-right">IGST Amt</th>
                 <th class="text-right">Grand Total</th>
                 <th>IRN Status</th>
