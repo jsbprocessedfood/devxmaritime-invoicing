@@ -131,11 +131,15 @@ const SAMPLE_INVOICE_DATA = {
 let lineItems = [];
 let currentLayoutMode = 0; // 0: split, 1: form-only, 2: preview-only
 let currentQRDataUrl = "";
+let invoiceDatabase = {};
+let databaseRevision = 0;
+let databaseReady = false;
 
 // --- INITIALIZATION ---
 document.addEventListener("DOMContentLoaded", () => {
   setupEventListeners();
   loadInvoiceData(SAMPLE_INVOICE_DATA);
+  initCentralDBSync();
   updateDBBadgeCount();
 });
 
@@ -543,8 +547,8 @@ function addItemCard(data) {
         <input type="number" class="form-control item-exrate" value="${data.exRate || 1}" step="0.01">
       </div>
       <div class="form-group form-grid-full">
-        <label>IGST Rate (%)</label>
-        <input type="number" class="form-control item-igstrate" value="${data.igstRate !== undefined ? data.igstRate : 18}" step="0.1">
+        <label>GST Rate (%)</label>
+        <input type="number" class="form-control item-gstrate" value="${data.gstRate !== undefined ? data.gstRate : (data.igstRate !== undefined ? data.igstRate : 18)}" step="0.1">
       </div>
     </div>
   `;
@@ -746,6 +750,8 @@ function renderQRCodeFromText(text) {
   tbody.innerHTML = "";
 
   let grandTaxable = 0;
+  let grandCGST = 0;
+  let grandSGST = 0;
   let grandIGST = 0;
   let grandTotal = 0;
 
@@ -757,14 +763,21 @@ function renderQRCodeFromText(text) {
     const cur = card.querySelector(".item-cur").value || "INR";
     const rate = parseFloat(card.querySelector(".item-rate").value) || 0;
     const exRate = parseFloat(card.querySelector(".item-exrate").value) || 1;
-    const igstRate = parseFloat(card.querySelector(".item-igstrate").value) || 0;
+    const gstRate = parseFloat(card.querySelector(".item-gstrate").value) || 0;
 
     const taxableAmount = qty * rate * (exRate > 0 ? exRate : 1);
-    const igstAmount = taxableAmount * (igstRate / 100);
-    const totalRowAmount = taxableAmount + igstAmount;
+    const gstParts = calculateGSTParts(
+      taxableAmount,
+      gstRate,
+      document.getElementById("compGSTIN").value,
+      document.getElementById("billToGSTIN").value
+    );
+    const totalRowAmount = taxableAmount + gstParts.cgst + gstParts.sgst + gstParts.igst;
 
     grandTaxable += taxableAmount;
-    grandIGST += igstAmount;
+    grandCGST += gstParts.cgst;
+    grandSGST += gstParts.sgst;
+    grandIGST += gstParts.igst;
     grandTotal += totalRowAmount;
 
     const tr = document.createElement("tr");
@@ -777,8 +790,10 @@ function renderQRCodeFromText(text) {
       <td class="text-right">${formatCurrency(rate)}</td>
       <td>${exRate !== 1 ? exRate : ''}</td>
       <td class="text-right">${formatCurrency(taxableAmount)}</td>
-      <td>${igstRate}</td>
-      <td class="text-right">${formatCurrency(igstAmount)}</td>
+      <td>${gstRate}</td>
+      <td class="text-right">${formatCurrency(gstParts.cgst)}</td>
+      <td class="text-right">${formatCurrency(gstParts.sgst)}</td>
+      <td class="text-right">${formatCurrency(gstParts.igst)}</td>
       <td class="text-right">${formatCurrency(totalRowAmount)}</td>
     `;
     tbody.appendChild(tr);
@@ -789,21 +804,14 @@ function renderQRCodeFromText(text) {
   eoeRow.className = "eoe-row";
   eoeRow.innerHTML = `
     <td class="text-left" style="border-bottom: none;"><strong>E&OE</strong></td>
-    <td style="border-bottom: none;"></td>
-    <td style="border-bottom: none;"></td>
-    <td style="border-bottom: none;"></td>
-    <td style="border-bottom: none;"></td>
-    <td style="border-bottom: none;"></td>
-    <td style="border-bottom: none;"></td>
-    <td style="border-bottom: none;"></td>
-    <td style="border-bottom: none;"></td>
-    <td style="border-bottom: none;"></td>
-    <td style="border-bottom: none;"></td>
+    ${Array.from({ length: 12 }, () => '<td style="border-bottom: none;"></td>').join("")}
   `;
   tbody.appendChild(eoeRow);
 
   // Update Totals display
   document.getElementById("viewTotalTaxable").textContent = formatCurrency(grandTaxable);
+  document.getElementById("viewTotalCGST").textContent = formatCurrency(grandCGST);
+  document.getElementById("viewTotalSGST").textContent = formatCurrency(grandSGST);
   document.getElementById("viewTotalIGST").textContent = formatCurrency(grandIGST);
   document.getElementById("viewTotalGrand").textContent = formatCurrency(grandTotal);
 
@@ -811,14 +819,99 @@ function renderQRCodeFromText(text) {
   document.getElementById("viewTotalInWords").textContent = numberToWordsIndian(grandTotal);
 }
 
-// --- INVOICE LOCAL DATABASE STORAGE SYSTEM ---
+// --- AUTHORITATIVE CENTRAL INVOICE DATABASE ---
 
 function getInvoiceDB() {
-  const data = localStorage.getItem("devx_invoice_db");
-  return data ? JSON.parse(data) : {};
+  return invoiceDatabase;
 }
 
-function saveInvoiceToDB() {
+function cacheInvoiceDB() {
+  localStorage.setItem("devx_invoice_db", JSON.stringify(invoiceDatabase));
+}
+
+function updateSyncBadge(statusClass, text) {
+  const badge = document.getElementById("centralSyncBadge");
+  if (badge) {
+    badge.className = `sync-status-badge status-${statusClass}`;
+    badge.textContent = text;
+  }
+}
+
+function applyCentralSnapshot(snapshot) {
+  if (!snapshot || !snapshot.invoices || typeof snapshot.invoices !== "object") {
+    throw new Error("The shared database returned an invalid response.");
+  }
+  invoiceDatabase = snapshot.invoices;
+  databaseRevision = snapshot.revision;
+  databaseReady = true;
+  cacheInvoiceDB();
+  updateDBBadgeCount();
+  updateSyncBadge("connected", `🟢 Shared DB · ${Object.keys(invoiceDatabase).length} invoices`);
+  if (document.getElementById("dbModal")?.style.display === "flex") renderInvoiceDBList();
+}
+
+async function fetchCentralDB() {
+  const response = await fetch("/api/state", { cache: "no-store" });
+  if (!response.ok) throw new Error(`Shared database unavailable (HTTP ${response.status}).`);
+  applyCentralSnapshot(await response.json());
+}
+
+async function initCentralDBSync() {
+  updateSyncBadge("syncing", "Connecting to shared database...");
+  try {
+    const cached = localStorage.getItem("devx_invoice_db");
+    if (cached) invoiceDatabase = JSON.parse(cached);
+    updateDBBadgeCount();
+    await fetchCentralDB();
+    if (window.EventSource) {
+      const events = new EventSource("/api/events");
+      events.addEventListener("state", () => fetchCentralDB().catch(markDatabaseOffline));
+      events.onerror = () => updateSyncBadge("syncing", "Reconnecting to shared database...");
+    }
+    window.setInterval(() => fetchCentralDB().catch(markDatabaseOffline), 10000);
+  } catch (error) {
+    markDatabaseOffline(error);
+  }
+}
+
+function markDatabaseOffline(error) {
+  console.error("Shared invoice database connection failed:", error);
+  updateSyncBadge("offline", "🔴 Shared database offline · edits disabled");
+}
+
+async function persistInvoiceChanges(records) {
+  if (!databaseReady) throw new Error("The shared invoice database is not connected.");
+  const response = await fetch("/api/invoices", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ expectedRevision: databaseRevision, records })
+  });
+  const result = await response.json();
+  if (response.status === 409) {
+    if (result.state) applyCentralSnapshot(result.state);
+    throw new Error("Another user updated the shared database. Latest data was loaded; review and retry your change.");
+  }
+  if (!response.ok) throw new Error(result.error || `Unable to save to shared database (HTTP ${response.status}).`);
+  applyCentralSnapshot(result.state);
+}
+
+async function deleteCentralInvoices(invNos) {
+  if (!databaseReady) throw new Error("The shared invoice database is not connected.");
+  const response = await fetch("/api/invoices", {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ expectedRevision: databaseRevision, invNos })
+  });
+  const result = await response.json();
+  if (response.status === 409) {
+    if (result.state) applyCentralSnapshot(result.state);
+    throw new Error("Another user updated the shared database. Latest data was loaded; review and retry your change.");
+  }
+  if (!response.ok) throw new Error(result.error || `Unable to delete from shared database (HTTP ${response.status}).`);
+  applyCentralSnapshot(result.state);
+}
+
+async function saveInvoiceToDB() {
   const invNo = document.getElementById("invNo").value.trim();
   if (!invNo) {
     alert("Please enter an Invoice No before saving to Database!");
@@ -838,7 +931,7 @@ function saveInvoiceToDB() {
       cur: card.querySelector(".item-cur").value || "INR",
       rate: parseFloat(card.querySelector(".item-rate").value) || 0,
       exRate: parseFloat(card.querySelector(".item-exrate").value) || 1,
-      igstRate: parseFloat(card.querySelector(".item-igstrate").value) || 0
+      gstRate: parseFloat(card.querySelector(".item-gstrate").value) || 0
     });
   });
 
@@ -898,15 +991,15 @@ function saveInvoiceToDB() {
 
     items: items,
     grandTotalText: document.getElementById("viewTotalGrand").textContent,
-    savedAt: new Date().toLocaleString()
+    savedAt: new Date().toISOString()
   };
 
-  const db = getInvoiceDB();
-  db[invNo] = invoiceRecord;
-  localStorage.setItem("devx_invoice_db", JSON.stringify(db));
-
-  updateDBBadgeCount();
-  alert(`✅ Invoice "${invNo}" saved successfully in Database!`);
+  try {
+    await persistInvoiceChanges([invoiceRecord]);
+    alert(`✅ Invoice "${invNo}" saved to the shared database.`);
+  } catch (error) {
+    alert(`Could not save invoice: ${error.message}`);
+  }
 }
 
 function updateDBBadgeCount() {
@@ -957,6 +1050,8 @@ function populateMasterCompanyFilter() {
 function calculateInvoiceTotals(inv) {
   let taxable = 0;
   let igst = 0;
+  let cgst = 0;
+  let sgst = 0;
   let grand = 0;
 
   if (inv.items && Array.isArray(inv.items)) {
@@ -964,20 +1059,32 @@ function calculateInvoiceTotals(inv) {
       const qty = parseFloat(item.qty) || 0;
       const rate = parseFloat(item.rate) || 0;
       const exRate = parseFloat(item.exRate) || 1;
-      const igstRate = parseFloat(item.igstRate) || 0;
+      const gstRate = parseFloat(item.gstRate !== undefined ? item.gstRate : item.igstRate) || 0;
 
       const taxAmt = qty * rate * (exRate > 0 ? exRate : 1);
-      const igstAmt = taxAmt * (igstRate / 100);
+      const taxParts = calculateGSTParts(taxAmt, gstRate, inv.compGSTIN, inv.billToGSTIN);
 
       taxable += taxAmt;
-      igst += igstAmt;
-      grand += (taxAmt + igstAmt);
+      cgst += taxParts.cgst;
+      sgst += taxParts.sgst;
+      igst += taxParts.igst;
+      grand += (taxAmt + taxParts.cgst + taxParts.sgst + taxParts.igst);
     });
   } else if (inv.grandTotalText) {
     grand = parseFloat(inv.grandTotalText.replace(/,/g, '')) || 0;
   }
 
-  return { taxable, igst, grand };
+  return { taxable, cgst, sgst, igst, grand };
+}
+
+function calculateGSTParts(taxableAmount, gstRate, sellerGSTIN, buyerGSTIN) {
+  const sellerState = String(sellerGSTIN || "").trim().match(/^(\d{2})/)?.[1];
+  const buyerState = String(buyerGSTIN || "").trim().match(/^(\d{2})/)?.[1];
+  if (sellerState && buyerState && sellerState === buyerState) {
+    const halfTax = taxableAmount * (gstRate / 2 / 100);
+    return { cgst: halfTax, sgst: halfTax, igst: 0 };
+  }
+  return { cgst: 0, sgst: 0, igst: taxableAmount * (gstRate / 100) };
 }
 
 function getFilteredMasterInvoices() {
@@ -1058,18 +1165,24 @@ function renderInvoiceDBList() {
 
   // Compute KPI Metrics for Filtered Dataset
   let totalTaxable = 0;
+  let totalCGST = 0;
+  let totalSGST = 0;
   let totalIGST = 0;
   let totalRevenue = 0;
 
   filteredInvoices.forEach(inv => {
     const totals = calculateInvoiceTotals(inv);
     totalTaxable += totals.taxable;
+    totalCGST += totals.cgst;
+    totalSGST += totals.sgst;
     totalIGST += totals.igst;
     totalRevenue += totals.grand;
   });
 
   if (document.getElementById("kpiTotalCount")) document.getElementById("kpiTotalCount").textContent = filteredInvoices.length;
   if (document.getElementById("kpiTotalTaxable")) document.getElementById("kpiTotalTaxable").textContent = "₹" + formatCurrency(totalTaxable);
+  if (document.getElementById("kpiTotalCGST")) document.getElementById("kpiTotalCGST").textContent = "₹" + formatCurrency(totalCGST);
+  if (document.getElementById("kpiTotalSGST")) document.getElementById("kpiTotalSGST").textContent = "₹" + formatCurrency(totalSGST);
   if (document.getElementById("kpiTotalIGST")) document.getElementById("kpiTotalIGST").textContent = "₹" + formatCurrency(totalIGST);
   if (document.getElementById("kpiTotalRevenue")) document.getElementById("kpiTotalRevenue").textContent = "₹" + formatCurrency(totalRevenue);
 
@@ -1080,7 +1193,7 @@ function renderInvoiceDBList() {
   if (document.getElementById("bulkPendingCount")) document.getElementById("bulkPendingCount").textContent = pendingAllCount;
 
   if (filteredInvoices.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="12" style="text-align: center; color: var(--text-muted); padding: 2.5rem;">No matching invoices found in database. Click "💾 Save Invoice" to add invoices.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="14" style="text-align: center; color: var(--text-muted); padding: 2.5rem;">No matching invoices found in database. Click "💾 Save Invoice" to add invoices.</td></tr>`;
     return;
   }
 
@@ -1100,6 +1213,8 @@ function renderInvoiceDBList() {
       <td><span style="font-family: monospace;">${escapeHtml(inv.billToGSTIN || '-')}</span></td>
       <td>${escapeHtml(inv.vessel || '-')} / ${escapeHtml(inv.blNo || '-')}</td>
       <td class="text-right">₹${formatCurrency(totals.taxable)}</td>
+      <td class="text-right">₹${formatCurrency(totals.cgst)}</td>
+      <td class="text-right">₹${formatCurrency(totals.sgst)}</td>
       <td class="text-right">₹${formatCurrency(totals.igst)}</td>
       <td class="text-right"><strong>₹${formatCurrency(totals.grand)}</strong></td>
       <td>
@@ -1152,15 +1267,15 @@ function getSelectedOrFilteredInvoices() {
   }
 }
 
-function deleteInvoiceFromDB(invNo) {
-  const db = getInvoiceDB();
-  delete db[invNo];
-  localStorage.setItem("devx_invoice_db", JSON.stringify(db));
-  updateDBBadgeCount();
-  renderInvoiceDBList();
+async function deleteInvoiceFromDB(invNo) {
+  try {
+    await deleteCentralInvoices([invNo]);
+  } catch (error) {
+    alert(`Could not delete invoice: ${error.message}`);
+  }
 }
 
-function deleteSelectedMasterInvoices() {
+async function deleteSelectedMasterInvoices() {
   const selectedCbs = document.querySelectorAll(".chk-master-item:checked");
   if (selectedCbs.length === 0) {
     alert("Please select at least one invoice using checkboxes to delete!");
@@ -1168,17 +1283,15 @@ function deleteSelectedMasterInvoices() {
   }
 
   if (confirm(`Are you sure you want to delete ${selectedCbs.length} selected invoice(s) permanently?`)) {
-    const db = getInvoiceDB();
-    selectedCbs.forEach(cb => {
-      delete db[cb.dataset.id];
-    });
-    localStorage.setItem("devx_invoice_db", JSON.stringify(db));
-    updateDBBadgeCount();
-    renderInvoiceDBList();
+    try {
+      await deleteCentralInvoices(Array.from(selectedCbs, cb => cb.dataset.id));
+    } catch (error) {
+      alert(`Could not delete invoices: ${error.message}`);
+    }
   }
 }
 
-function handleBulkEInvoice() {
+async function handleBulkEInvoice() {
   const db = getInvoiceDB();
   const allInvoices = Object.values(db);
   const pendingInvoices = allInvoices.filter(inv => !inv.irnNumber || inv.irnNumber.trim().length <= 10);
@@ -1216,7 +1329,12 @@ function handleBulkEInvoice() {
       count++;
     });
 
-    localStorage.setItem("devx_invoice_db", JSON.stringify(db));
+    try {
+      await persistInvoiceChanges(pendingInvoices);
+    } catch (error) {
+      alert(`Could not save generated invoice updates: ${error.message}`);
+      return;
+    }
 
     const currentInvNo = document.getElementById("invNo").value.trim();
     if (db[currentInvNo]) {
@@ -1254,12 +1372,12 @@ function exportDatabaseJSON() {
   alert(`💾 Database Backup exported successfully!\n\nContains ${count} saved invoice records.\nYou can save this file into your project folder or back it up anywhere on your computer.`);
 }
 
-function handleImportDatabaseJSON(e) {
+async function handleImportDatabaseJSON(e) {
   const file = e.target.files[0];
   if (!file) return;
 
   const reader = new FileReader();
-  reader.onload = (evt) => {
+  reader.onload = async (evt) => {
     try {
       const importedData = JSON.parse(evt.target.result);
       if (typeof importedData !== 'object' || Array.isArray(importedData)) {
@@ -1267,22 +1385,11 @@ function handleImportDatabaseJSON(e) {
         return;
       }
 
-      const existingDB = getInvoiceDB();
-      let importedCount = 0;
-
-      for (const [invNo, record] of Object.entries(importedData)) {
-        if (record && record.invNo) {
-          existingDB[invNo] = record;
-          importedCount++;
-        }
-      }
-
-      localStorage.setItem("devx_invoice_db", JSON.stringify(existingDB));
-      updateDBBadgeCount();
-      renderInvoiceDBList();
-      alert(`📂 Successfully imported ${importedCount} invoice(s) into your Master Database!`);
+      const importedRecords = Object.values(importedData).filter(record => record && record.invNo);
+      await persistInvoiceChanges(importedRecords);
+      alert(`📂 Successfully imported ${importedRecords.length} invoice(s) into the shared database!`);
     } catch (err) {
-      alert("Error reading JSON database file: " + err.message);
+      alert("Could not import database JSON: " + err.message);
     }
   };
   reader.readAsText(file);
@@ -1303,7 +1410,7 @@ async function handleImportPDFInvoices(e) {
   pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 
   let successCount = 0;
-  const existingDB = getInvoiceDB();
+  const importedRecords = [];
 
   for (const file of files) {
     try {
@@ -1321,7 +1428,7 @@ async function handleImportPDFInvoices(e) {
       const parsedInvoice = parseStructuredPDFInvoice(fullTextLines, file.name);
 
       if (parsedInvoice && parsedInvoice.invNo) {
-        existingDB[parsedInvoice.invNo] = parsedInvoice;
+        importedRecords.push(parsedInvoice);
         successCount++;
         loadInvoiceData(parsedInvoice);
       }
@@ -1330,9 +1437,16 @@ async function handleImportPDFInvoices(e) {
     }
   }
 
-  localStorage.setItem("devx_invoice_db", JSON.stringify(existingDB));
-  updateDBBadgeCount();
-  renderInvoiceDBList();
+  if (importedRecords.length) {
+    try {
+      await persistInvoiceChanges(importedRecords);
+      renderInvoiceDBList();
+    } catch (error) {
+      alert(`PDFs were parsed, but could not be saved to the shared database: ${error.message}`);
+      e.target.value = "";
+      return;
+    }
+  }
 
   if (successCount > 0) {
     alert(`🎉 Successfully extracted and imported ${successCount} PDF invoice(s) with exact field data!\n\nImported Invoice loaded onto editor screen. Click "⚡ E-Invoice API" or "⚡ Bulk E-Invoice" to generate IRNs & QR Codes!`);
@@ -1446,28 +1560,33 @@ function parseStructuredPDFInvoice(lines, fileName) {
   // 6. Line Items Table Parsing
   const items = [];
   lines.forEach(line => {
-    const itemMatch = line.match(/^(.+?)\s+(99\d{4})\s+([A-Z0-9]+)\s+(\d+)\s+([A-Z]{3})\s+([\d,]+\.?\d*)\s+([\d\.]+)\s+([\d,]+\.?\d*)\s+(\d+)\s+([\d,]+\.?\d*)\s+([\d,]+\.?\d*)$/);
-    if (itemMatch) {
-      items.push({
-        description: itemMatch[1].trim(),
-        sacHsn: itemMatch[2].trim(),
-        cntrType: itemMatch[3].trim(),
-        qty: parseFloat(itemMatch[4]) || 1,
-        cur: itemMatch[5].trim(),
-        rate: parseFloat(itemMatch[6].replace(/,/g, '')) || 0,
-        exRate: parseFloat(itemMatch[7]) || 1,
-        igstRate: parseFloat(itemMatch[9]) || 5
-      });
-    }
+    const hsnMatch = line.match(/^(.*?)\s+(99\d{4})\s+(.+)$/);
+    if (!hsnMatch) return;
+    const columns = hsnMatch[3].trim().split(/\s+/);
+    const hasContainerType = columns.length && !/^\d+(?:\.\d+)?$/.test(columns[0]);
+    if (hasContainerType) columns.shift();
+    if (columns.length < 8 || !/^[A-Z]{3}$/.test(columns[1] || "")) return;
+
+    const numeric = value => parseFloat(String(value || "").replace(/,/g, "")) || 0;
+    const qty = numeric(columns[0]);
+    const rate = numeric(columns[2]);
+    const exRate = numeric(columns[3]) || 1;
+    const gstRate = numeric(columns[5]);
+    if (!qty || !rate || !gstRate) return;
+
+    items.push({
+      description: hsnMatch[1].trim(),
+      sacHsn: hsnMatch[2],
+      cntrType: hasContainerType ? hsnMatch[3].split(/\s+/)[0] : "",
+      qty,
+      cur: columns[1],
+      rate,
+      exRate,
+      gstRate
+    });
   });
 
-  if (items.length === 0) {
-    items.push(
-      { description: "OCEAN FREIGHT", sacHsn: "996521", cntrType: "40RF", qty: 1, cur: "USD", rate: 5337, exRate: 97.05, igstRate: 5 },
-      { description: "BUNKER ADJUSTMENT FACTOR", sacHsn: "996521", cntrType: "40RF", qty: 1, cur: "USD", rate: 1363, exRate: 97.05, igstRate: 5 },
-      { description: "EMERGENCY BUNKER SURCHARGE (EXP)", sacHsn: "996521", cntrType: "40RF", qty: 1, cur: "USD", rate: 1600, exRate: 97.05, igstRate: 5 }
-    );
-  }
+  if (items.length === 0) return null;
 
   // 7. Bank Details
   let beneficiaryName = findValue(/Beneficiary Name\s*[:\s]*([^\n\r]+)/i) || compName;
@@ -1588,6 +1707,8 @@ function exportInvoicesToExcel(invoices) {
       "No of Containers": inv.noOfContainers,
       "Container Numbers": inv.containerNos,
       "Taxable Amount (INR)": totals.taxable,
+      "CGST Amount (INR)": totals.cgst,
+      "SGST Amount (INR)": totals.sgst,
       "IGST Amount (INR)": totals.igst,
       "Grand Total (INR)": totals.grand,
       "Grand Total in Words": inv.grandTotalText,
@@ -1602,11 +1723,11 @@ function exportInvoicesToExcel(invoices) {
         const qty = parseFloat(item.qty) || 0;
         const rate = parseFloat(item.rate) || 0;
         const exRate = parseFloat(item.exRate) || 1;
-        const igstRate = parseFloat(item.igstRate) || 0;
+        const gstRate = parseFloat(item.gstRate !== undefined ? item.gstRate : item.igstRate) || 0;
 
         const taxAmt = qty * rate * (exRate > 0 ? exRate : 1);
-        const igstAmt = taxAmt * (igstRate / 100);
-        const totalAmt = taxAmt + igstAmt;
+        const taxParts = calculateGSTParts(taxAmt, gstRate, inv.compGSTIN, inv.billToGSTIN);
+        const totalAmt = taxAmt + taxParts.cgst + taxParts.sgst + taxParts.igst;
 
         itemRows.push({
           "Invoice Number": inv.invNo,
@@ -1621,8 +1742,10 @@ function exportInvoicesToExcel(invoices) {
           "Rate": rate,
           "Ex Rate": exRate,
           "Taxable Amount (INR)": taxAmt,
-          "IGST Rate (%)": igstRate,
-          "IGST Amount (INR)": igstAmt,
+          "GST Rate (%)": gstRate,
+          "CGST Amount (INR)": taxParts.cgst,
+          "SGST Amount (INR)": taxParts.sgst,
+          "IGST Amount (INR)": taxParts.igst,
           "Total Row Amount (INR)": totalAmt
         });
       });
@@ -1657,6 +1780,8 @@ function exportInvoicesToCSV(invoices) {
       "Vessel": inv.vessel,
       "B/L Number": inv.blNo,
       "Taxable Amount": totals.taxable,
+      "CGST Amount": totals.cgst,
+      "SGST Amount": totals.sgst,
       "IGST Amount": totals.igst,
       "Grand Total": totals.grand,
       "IRN Number": inv.irnNumber || ""
@@ -1699,7 +1824,7 @@ function exportCurrentInvoiceTallyXML() {
         qty: parseFloat(card.querySelector(".item-qty").value) || 0,
         rate: parseFloat(card.querySelector(".item-rate").value) || 0,
         exRate: parseFloat(card.querySelector(".item-exrate").value) || 1,
-        igstRate: parseFloat(card.querySelector(".item-igstrate").value) || 0
+        gstRate: parseFloat(card.querySelector(".item-gstrate").value) || 0
       }))
     };
   }
@@ -1774,7 +1899,21 @@ function exportInvoicesToTallyXML(invoices) {
     xml += `              <AMOUNT>${totals.taxable.toFixed(2)}</AMOUNT>\n`;
     xml += `            </ALLLEDGERENTRIES.LIST>\n`;
 
-    // 3. Tax Ledgers (Output IGST)
+    // 3. Tax Ledgers
+    if (totals.cgst > 0) {
+      xml += `            <ALLLEDGERENTRIES.LIST>\n`;
+      xml += `              <LEDGERNAME>Output CGST</LEDGERNAME>\n`;
+      xml += `              <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>\n`;
+      xml += `              <AMOUNT>${totals.cgst.toFixed(2)}</AMOUNT>\n`;
+      xml += `            </ALLLEDGERENTRIES.LIST>\n`;
+    }
+    if (totals.sgst > 0) {
+      xml += `            <ALLLEDGERENTRIES.LIST>\n`;
+      xml += `              <LEDGERNAME>Output SGST</LEDGERNAME>\n`;
+      xml += `              <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>\n`;
+      xml += `              <AMOUNT>${totals.sgst.toFixed(2)}</AMOUNT>\n`;
+      xml += `            </ALLLEDGERENTRIES.LIST>\n`;
+    }
     if (totals.igst > 0) {
       xml += `            <ALLLEDGERENTRIES.LIST>\n`;
       xml += `              <LEDGERNAME>Output IGST 18%</LEDGERNAME>\n`;
@@ -1857,10 +1996,10 @@ function buildNICSchemaPayload(inv) {
     const qty = parseFloat(item.qty) || 1;
     const rate = parseFloat(item.rate) || 0;
     const exRate = parseFloat(item.exRate) || 1;
-    const igstRate = parseFloat(item.igstRate) || 18;
+    const gstRate = parseFloat(item.gstRate !== undefined ? item.gstRate : item.igstRate) || 18;
 
     const taxVal = qty * rate * (exRate > 0 ? exRate : 1);
-    const igstVal = taxVal * (igstRate / 100);
+    const taxParts = calculateGSTParts(taxVal, gstRate, inv.compGSTIN, inv.billToGSTIN);
 
     return {
       SlNo: String(idx + 1),
@@ -1872,11 +2011,11 @@ function buildNICSchemaPayload(inv) {
       TotAmt: taxVal,
       Discount: 0,
       AssAmt: taxVal,
-      GstRt: igstRate,
-      IgstVal: parseFloat(igstVal.toFixed(2)),
-      CgstVal: 0,
-      SgstVal: 0,
-      TotItemVal: parseFloat((taxVal + igstVal).toFixed(2))
+      GstRt: gstRate,
+      IgstVal: parseFloat(taxParts.igst.toFixed(2)),
+      CgstVal: parseFloat(taxParts.cgst.toFixed(2)),
+      SgstVal: parseFloat(taxParts.sgst.toFixed(2)),
+      TotItemVal: parseFloat((taxVal + taxParts.cgst + taxParts.sgst + taxParts.igst).toFixed(2))
     };
   });
 
@@ -1913,8 +2052,8 @@ function buildNICSchemaPayload(inv) {
     ItemList: itemList,
     ValDtls: {
       AssVal: parseFloat(totals.taxable.toFixed(2)),
-      CgstVal: 0,
-      SgstVal: 0,
+      CgstVal: parseFloat(totals.cgst.toFixed(2)),
+      SgstVal: parseFloat(totals.sgst.toFixed(2)),
       IgstVal: parseFloat(totals.igst.toFixed(2)),
       CesVal: 0,
       RndOffAmt: 0,
@@ -1959,7 +2098,7 @@ function handleEInvViewPayload() {
   document.getElementById("einvLogsBox").textContent = `// NIC GST E-INVOICE JSON SCHEMA V1.04 PAYLOAD:\n` + JSON.stringify(payload, null, 2);
 }
 
-function handleEInvGenerateIRN() {
+async function handleEInvGenerateIRN() {
   if (!currentEInvTargetData) return;
 
   const envRadio = document.querySelector('input[name="envMode"]:checked');
@@ -2008,16 +2147,18 @@ function handleEInvGenerateIRN() {
     updateLivePreview();
   }
 
-  const db = getInvoiceDB();
-  db[currentEInvTargetData.invNo] = currentEInvTargetData;
-  localStorage.setItem("devx_invoice_db", JSON.stringify(db));
-  updateDBBadgeCount();
+  try {
+    await persistInvoiceChanges([currentEInvTargetData]);
+  } catch (error) {
+    alert(`IRN data could not be saved to the shared database: ${error.message}`);
+    return;
+  }
 
   document.getElementById("einvLogsBox").textContent = JSON.stringify(irnResponse, null, 2);
   alert(`⚡ IRN & QR Code Generated Successfully via ${env} API!\n\nIRN: ${mockIRN}\nAck No: ${mockAckNo}\n\nStamped directly onto invoice!`);
 }
 
-function handleEInvCancelIRN() {
+async function handleEInvCancelIRN() {
   if (!currentEInvTargetData || !currentEInvTargetData.irnNumber) {
     alert("No IRN generated yet for this invoice to cancel!");
     return;
@@ -2043,10 +2184,12 @@ function handleEInvCancelIRN() {
       updateLivePreview();
     }
 
-    const db = getInvoiceDB();
-    db[currentEInvTargetData.invNo] = currentEInvTargetData;
-    localStorage.setItem("devx_invoice_db", JSON.stringify(db));
-    updateDBBadgeCount();
+    try {
+      await persistInvoiceChanges([currentEInvTargetData]);
+    } catch (error) {
+      alert(`IRN cancellation could not be saved to the shared database: ${error.message}`);
+      return;
+    }
 
     document.getElementById("einvLogsBox").textContent = JSON.stringify(cancelResponse, null, 2);
     alert("❌ IRN Cancelled successfully!");

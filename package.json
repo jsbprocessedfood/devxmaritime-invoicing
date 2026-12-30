@@ -1,0 +1,12 @@
+{
+  "name": "devxmaritime-invoicing",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Maritime invoice builder with an authoritative shared invoice database",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
